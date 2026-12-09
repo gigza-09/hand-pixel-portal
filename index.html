@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Hand Pixel Portal</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; background: #0b0b0b; color: #eee; overflow: hidden;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas#out { max-width: 100vw; max-height: 100vh; image-rendering: pixelated; }
+  video { display: none; }
+  #hud { position: fixed; left: 16px; bottom: 14px; font-size: 12px; line-height: 1.6; opacity: .8;
+    background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 6px; pointer-events: none; }
+  #hud b { color: #ffe600; }
+  #status { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); font-size: 13px;
+    background: rgba(0,0,0,.6); padding: 6px 14px; border-radius: 20px; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 18px; align-items: center;
+    justify-content: center; background: #0b0b0b; z-index: 10; text-align: center; padding: 24px; }
+  #start h1 { font-size: 28px; letter-spacing: 2px;
+    background: linear-gradient(90deg,#ff2bd6,#ffe600,#00f0ff,#7cff00); -webkit-background-clip: text; color: transparent; }
+  #start p { max-width: 460px; font-size: 13px; opacity: .75; line-height: 1.6; }
+  #start button { font: inherit; font-size: 15px; padding: 12px 26px; border: 2px solid #ffe600; background: none;
+    color: #ffe600; cursor: pointer; border-radius: 4px; }
+  #start button:hover { background: #ffe600; color: #000; }
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>HAND PIXEL PORTAL</h1>
+  <p>Show both hands to the camera. Your two thumbs and two index fingertips become the four corners
+     of a frame. Pull your pinches apart to stretch it, and everything inside the frame turns into glitchy colour pixels.</p>
+  <button id="go">Start camera</button>
+</div>
+<div id="stage"><canvas id="out"></canvas></div>
+<video id="cam" playsinline muted></video>
+<div id="status">Loading hand tracker…</div>
+<div id="hud">
+  <b>Both hands</b> → thumbs + index tips draw the frame<br>
+  <b>M</b> change effect &nbsp; <b>F</b> freeze frame &nbsp; <b>[ ]</b> pixel size<br>
+  <b>B</b> black outside / camera outside &nbsp; <b>H</b> hide this
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById("cam");
+const out = document.getElementById("out");
+const ctx = out.getContext("2d");
+const statusEl = document.getElementById("status");
+const hud = document.getElementById("hud");
+
+// Offscreen canvases: small one for sampling, small one for the effect
+const sampleCv = document.createElement("canvas");
+const sampleCtx = sampleCv.getContext("2d", { willReadFrequently: true });
+const fxCv = document.createElement("canvas");
+const fxCtx = fxCv.getContext("2d");
+
+let landmarker = null;
+let W = 1280, H = 720;
+let pixel = 6;              // size of one glitch pixel on screen
+let mode = 0;               // effect variant
+const MODES = ["Rainbow noise", "Thermal glitch", "Acid bands"];
+let blackOutside = false;
+let frozen = false;
+let quad = null;            // smoothed 4 corners [{x,y}...] in screen pixels
+let lastSeen = 0;
+
+function setStatus(t) { statusEl.textContent = t; statusEl.style.display = t ? "block" : "none"; }
+
+// ---------- setup ----------
+async function initTracker() {
+  const files = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = (delegate) => ({
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate
+    },
+    runningMode: "VIDEO",
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+  try { landmarker = await HandLandmarker.createFromOptions(files, opts("GPU")); }
+  catch { landmarker = await HandLandmarker.createFromOptions(files, opts("CPU")); }
+}
+
+async function initCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  W = video.videoWidth; H = video.videoHeight;
+  out.width = W; out.height = H;
+  fitCanvas();
+}
+
+function fitCanvas() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  out.style.width = W * s + "px"; out.style.height = H * s + "px";
+}
+addEventListener("resize", fitCanvas);
+
+document.getElementById("go").onclick = async () => {
+  document.getElementById("start").style.display = "none";
+  try {
+    setStatus("Starting camera…");
+    await initCamera();
+    setStatus("Loading hand tracker…");
+    await initTracker();
+    setStatus("Show both hands ✋ ✋");
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    setStatus("Camera or tracker failed: " + (e.message || e) + ". Allow camera access and reload.");
+  }
+};
+
+// ---------- keys ----------
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "m") { mode = (mode + 1) % MODES.length; flash("Effect: " + MODES[mode]); }
+  if (k === "f") { frozen = !frozen; flash(frozen ? "Frame frozen (F to release)" : "Frame follows hands"); }
+  if (k === "b") { blackOutside = !blackOutside; }
+  if (k === "h") { hud.style.display = hud.style.display === "none" ? "block" : "none"; }
+  if (k === "[") { pixel = Math.max(2, pixel - 1); flash("Pixel size " + pixel); }
+  if (k === "]") { pixel = Math.min(24, pixel + 1); flash("Pixel size " + pixel); }
+});
+let flashT = 0;
+function flash(t) { setStatus(t); flashT = performance.now(); }
+
+// ---------- hand -> quad ----------
+function cornersFromHands(res) {
+  if (!res.landmarks || res.landmarks.length < 2) return null;
+  const pts = [];
+  for (const hand of res.landmarks.slice(0, 2)) {
+    for (const i of [4, 8]) {                    // 4 = thumb tip, 8 = index tip
+      // mirror x so it behaves like a mirror (selfie view)
+      pts.push({ x: (1 - hand[i].x) * W, y: hand[i].y * H });
+    }
+  }
+  // order the 4 points around their centre so the shape never self-crosses
+  const cx = pts.reduce((a, p) => a + p.x, 0) / 4;
+  const cy = pts.reduce((a, p) => a + p.y, 0) / 4;
+  pts.sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+  return pts;
+}
+
+function smoothQuad(target) {
+  if (!quad) { quad = target.map(p => ({ ...p })); return; }
+  // match each smoothed corner with the nearest new point to avoid corner swapping
+  const used = new Set();
+  for (const q of quad) {
+    let best = -1, bd = Infinity;
+    target.forEach((t, j) => {
+      if (used.has(j)) return;
+      const d = (t.x - q.x) ** 2 + (t.y - q.y) ** 2;
+      if (d < bd) { bd = d; best = j; }
+    });
+    used.add(best);
+    q.x += (target[best].x - q.x) * 0.45;
+    q.y += (target[best].y - q.y) * 0.45;
+  }
+  // re-sort so polygon stays clean
+  const cx = quad.reduce((a, p) => a + p.x, 0) / 4;
+  const cy = quad.reduce((a, p) => a + p.y, 0) / 4;
+  quad.sort((a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx));
+}
+
+function quadArea(q) {
+  let a = 0;
+  for (let i = 0; i < 4; i++) { const p = q[i], n = q[(i + 1) % 4]; a += p.x * n.y - n.x * p.y; }
+  return Math.abs(a / 2);
+}
+
+// ---------- glitch effect ----------
+function hsl2rgb(h, s, l) {
+  h = ((h % 1) + 1) % 1;
+  const k = (n) => (n + h * 12) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  return [f(0) * 255, f(8) * 255, f(4) * 255];
+}
+
+// cheap hash for per-pixel noise that flickers over time
+function hash(x, y, t) {
+  let h = (x * 374761393 + y * 668265263 + t * 2147483647) | 0;
+  h = (h ^ (h >>> 13)) * 1274126177;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+function renderGlitch(time) {
+  const gw = Math.ceil(W / pixel), gh = Math.ceil(H / pixel);
+  if (sampleCv.width !== gw || sampleCv.height !== gh) {
+    sampleCv.width = fxCv.width = gw; sampleCv.height = fxCv.height = gh;
+  }
+  // mirrored, downsampled camera frame
+  sampleCtx.save();
+  sampleCtx.translate(gw, 0); sampleCtx.scale(-1, 1);
+  sampleCtx.drawImage(video, 0, 0, gw, gh);
+  sampleCtx.restore();
+
+  const src = sampleCtx.getImageData(0, 0, gw, gh).data;
+  const img = fxCtx.createImageData(gw, gh);
+  const d = img.data;
+  const t = time * 0.001;
+  const tick = Math.floor(time / 70);            // noise refresh rate (~14 fps for the grainy look)
+
+  const lumAt = (x, y) => {
+    x = Math.max(0, Math.min(gw - 1, x)); y = Math.max(0, Math.min(gh - 1, y));
+    const i = (y * gw + x) * 4;
+    return (src[i] * 0.299 + src[i + 1] * 0.587 + src[i + 2] * 0.114) / 255;
+  };
+
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const i = (y * gw + x) * 4;
+      const l = lumAt(x, y);
+      const edge = Math.abs(l - lumAt(x + 1, y)) + Math.abs(l - lumAt(x, y + 1));
+      const n = hash(x, y, tick);
+      let r, g, b;
+
+      if (edge > 0.22) {
+        // bright yellow / red contour lines, like the reference
+        [r, g, b] = n > 0.5 ? [255, 235, 0] : [255, 40, 40];
+      } else if (mode === 0) {
+        // Rainbow noise: brightness picks a hue band, noise scatters neighbours across the spectrum
+        const band = Math.floor(l * 7) / 7;
+        const hue = band * 1.6 + n * 0.35 + t * 0.05;
+        const light = l < 0.08 ? 0 : 0.35 + n * 0.3;
+        [r, g, b] = hsl2rgb(hue, 1, light);
+      } else if (mode === 1) {
+        // Thermal glitch: dark→blue/purple, mid→magenta/red, bright→yellow/white, with grain
+        const v = Math.min(1, Math.max(0, l + (n - 0.5) * 0.25));
+        const hue = 0.72 - v * 0.6;
+        [r, g, b] = hsl2rgb(hue, 1, 0.15 + v * 0.6);
+      } else {
+        // Acid bands: posterised stripes that scroll with time
+        const stripe = Math.floor(l * 10 + t * 2 + (n > 0.85 ? 3 : 0)) % 5;
+        const pal = [[255, 0, 200], [0, 240, 255], [124, 255, 0], [255, 230, 0], [120, 0, 255]];
+        [r, g, b] = pal[(stripe + 5) % 5];
+        if (l < 0.07) r = g = b = 0;
+      }
+      d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255;
+    }
+  }
+  fxCtx.putImageData(img, 0, 0);
+}
+
+// ---------- main loop ----------
+let lastVideoTime = -1;
+let result = null;
+
+function loop(time) {
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    result = landmarker.detectForVideo(video, time);
+  }
+
+  if (!frozen) {
+    const target = result ? cornersFromHands(result) : null;
+    if (target) { smoothQuad(target); lastSeen = time; }
+    else if (time - lastSeen > 300) quad = null;    // short grace period so it doesn't flicker
+  }
+
+  // background: mirrored camera (or black)
+  ctx.save();
+  if (blackOutside) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H); }
+  else { ctx.translate(W, 0); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, W, H); }
+  ctx.restore();
+
+  if (quad && quadArea(quad) > 400) {
+    renderGlitch(time);
+    ctx.save();
+    ctx.beginPath();
+    quad.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    ctx.closePath();
+    ctx.clip();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(fxCv, 0, 0, fxCv.width * pixel, fxCv.height * pixel);
+    ctx.restore();
+
+    // frame outline + corner dots
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#fff";
+    ctx.beginPath();
+    quad.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    ctx.closePath(); ctx.stroke();
+    ctx.fillStyle = frozen ? "#00f0ff" : "#ffe600";
+    quad.forEach(p => { ctx.beginPath(); ctx.arc(p.x, p.y, 7, 0, Math.PI * 2); ctx.fill(); });
+
+    if (!flashT) setStatus("");
+  } else if (!flashT || time - flashT > 1500) {
+    setStatus(result && result.landmarks && result.landmarks.length === 1
+      ? "One hand found. Show the other one ✋" : "Show both hands ✋ ✋");
+  }
+  if (flashT && time - flashT > 1500) { flashT = 0; }
+
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
